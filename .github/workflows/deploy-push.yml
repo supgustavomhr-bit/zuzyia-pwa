@@ -1,0 +1,137 @@
+name: Corrigir ZuzyIA Push
+on:
+  push:
+    paths:
+      - '.github/workflows/deploy-push.yml'
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+      - run: |
+          if [ ! -f supabase/config.toml ] && [ ! -f supabase/config.jsonc ]; then
+            supabase init
+          fi
+          mkdir -p supabase/functions/send-push
+          cat > supabase/functions/send-push/index.ts <<'EOF'
+          import { createClient } from "npm:@supabase/supabase-js@2";
+          import webpush from "npm:web-push@3.6.7";
+
+          const cors = {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Headers": "authorization, apikey, content-type, x-client-info",
+            "Access-Control-Allow-Methods": "POST, GET, OPTIONS"
+          };
+
+          const json = (body: object, status = 200) =>
+            Response.json(body, { status, headers: cors });
+
+          Deno.serve(async (req) => {
+            if (req.method === "OPTIONS")
+              return new Response(null, { status: 204, headers: cors });
+
+            try {
+              const token = req.headers.get("Authorization") || "";
+              const url = Deno.env.get("SUPABASE_URL")!;
+              const key = Deno.env.get("SUPABASE_ANON_KEY")!;
+
+              const db = createClient(url, key, {
+                global: { headers: { Authorization: token } },
+                auth: { persistSession: false }
+              });
+
+              const { data: { user }, error: authError } =
+                await db.auth.getUser(token.replace(/^Bearer\s+/i, ""));
+
+              if (authError || !user)
+                return json({ ok: false, error: "Usuário não autenticado" }, 401);
+
+              const input = req.method === "POST" ? await req.json() : {};
+
+              let query = db.from("push_subscriptions")
+                .select("id,endpoint,p256dh,auth")
+                .eq("user_id", user.id)
+                .eq("is_active", true);
+
+              const id = input.subscriptionId || input.subscription_id;
+              if (id) query = query.eq("id", id);
+
+              const { data: subs, error } = await query.limit(5);
+
+              if (error)
+                return json({ ok: false, error: error.message }, 500);
+
+              const publicKey = Deno.env.get("VAPID_PUBLIC_KEY");
+              const privateKey = Deno.env.get("VAPID_PRIVATE_KEY");
+
+              if (input.ping || new URL(req.url).searchParams.has("ping"))
+                return json({
+                  ok: Boolean(publicKey && privateKey),
+                  activeSubscriptions: subs?.length || 0
+                });
+
+              if (!publicKey || !privateKey)
+                return json({ ok: false, error: "VAPID indisponível" }, 503);
+
+              if (!subs?.length)
+                return json({ ok: false, error: "Nenhum dispositivo registrado" }, 404);
+
+              webpush.setVapidDetails(
+                "mailto:push@nywoiwqdaenbrxzmbizp.supabase.co",
+                publicKey,
+                privateKey
+              );
+
+              let sent = 0;
+
+              const amount = typeof input.amount === "number"
+                ? input.amount.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })
+                : "";
+
+              const title = "[SIMULAÇÃO] " +
+                String(input.title || "Venda de teste").replace(/^\[SIMULAÇÃO\]\s*/, "");
+
+              for (const sub of subs) {
+                try {
+                  const endpoint = new URL(sub.endpoint);
+                  if (endpoint.protocol !== "https:" ||
+                      endpoint.hostname !== "web.push.apple.com") continue;
+
+                  await webpush.sendNotification({
+                    endpoint: sub.endpoint,
+                    keys: { p256dh: sub.p256dh, auth: sub.auth }
+                  }, JSON.stringify({
+                    title,
+                    body: "Venda simulada " + amount + " • " + String(input.productName || "Demonstração"),
+                    tag: "zuzyia-" + Date.now(),
+                    url: "/"
+                  }), { TTL: 300, urgency: "high" });
+
+                  sent++;
+                } catch (e) {
+                  console.error("Falha no envio", e instanceof Error ? e.message : "erro");
+                }
+              }
+
+              return json({
+                ok: sent > 0,
+                sent,
+                error: sent ? undefined : "Falha na entrega Web Push"
+              }, sent ? 200 : 502);
+
+            } catch (e) {
+              return json({
+                ok: false,
+                error: e instanceof Error ? e.message : "Erro interno"
+              }, 500);
+            }
+          });
+          EOF
+          supabase functions deploy send-push --remote=nywoiwqdaenbrxzmbizp --yes
