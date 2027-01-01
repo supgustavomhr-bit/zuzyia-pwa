@@ -92,11 +92,14 @@ jobs:
               let sent = 0;
 
               const amount = typeof input.amount === "number"
-                ? input.amount.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })
-                : "";
+                ? "R$" + input.amount.toLocaleString("pt-BR", {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2
+                  })
+                : "Valor não informado";
 
-              const title = "[SIMULAÇÃO] " +
-                String(input.title || "Venda de teste").replace(/^\[SIMULAÇÃO\]\s*/, "");
+              const title = "Venda aprovada!";
+              const product = String(input.productName || "Demonstração");
 
               for (const sub of subs) {
                 try {
@@ -109,7 +112,7 @@ jobs:
                     keys: { p256dh: sub.p256dh, auth: sub.auth }
                   }, JSON.stringify({
                     title,
-                    body: "Venda simulada " + amount + " • " + String(input.productName || "Demonstração"),
+                    body: "Você vendeu " + product + " de: " + amount,
                     tag: "zuzyia-" + Date.now(),
                     url: "/"
                   }), { TTL: 300, urgency: "high" });
@@ -134,4 +137,4 @@ jobs:
             }
           });
           EOF
-          supabase functions deploy send-push --remote=nywoiwqdaenbrxzmbizp --yes
+          supabase functions deploy send-push --project-ref nywoiwqdaenbrxzmbizp --yes
