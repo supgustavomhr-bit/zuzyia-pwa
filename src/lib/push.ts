@@ -2,29 +2,29 @@ import { supabase } from "./supabase";
 
 export const VAPID_PUBLIC_KEY = (import.meta.env.VITE_VAPID_PUBLIC_KEY as string) || "";
 
-let sessionTask: Promise<string> | null = null;
+let loginTask: Promise<string> | null = null;
 
 async function ensureSession(): Promise<string> {
-  if (!sessionTask) {
-    sessionTask = (async () => {
+  if (!loginTask) {
+    loginTask = (async () => {
       const { data, error } = await supabase.auth.getSession();
       if (error) throw error;
       if (data.session) return data.session.user.id;
-
       const result = await supabase.auth.signInAnonymously();
       if (result.error) throw result.error;
-      if (!result.data.user) throw new Error("Falha na autenticação automática.");
+      if (!result.data.user) throw new Error("Falha na autenticação.");
       return result.data.user.id;
-    })().finally(() => { sessionTask = null; });
+    })().finally(() => { loginTask = null; });
   }
-  return sessionTask;
+  return loginTask;
 }
 
 export function getOrCreateDeviceId(): string {
-  let id = localStorage.getItem("zuzyia_device_id");
+  const key = "zuzyia_device_id";
+  let id = localStorage.getItem(key);
   if (!id) {
     id = crypto.randomUUID();
-    localStorage.setItem("zuzyia_device_id", id);
+    localStorage.setItem(key, id);
   }
   return id;
 }
@@ -46,10 +46,8 @@ export function getNotificationPermissionSafe(): NotificationPermission | "unsup
 
 function urlBase64ToUint8Array(b: string): Uint8Array {
   const pad = "=".repeat((4 - b.length % 4) % 4);
-  return Uint8Array.from(
-    atob((b + pad).replace(/-/g, "+").replace(/_/g, "/")),
-    c => c.charCodeAt(0)
-  );
+  const raw = atob((b + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(raw, c => c.charCodeAt(0));
 }
 
 function abToB64Url(buf: ArrayBuffer | null): string {
@@ -71,11 +69,11 @@ export function detectDeviceLabel(): string {
 }
 
 export async function enableWebPushOnDevice(customLabel?: string) {
-  if (!("Notification" in window)) throw new Error("Notificações indisponíveis.");
+  if (!("Notification" in window)) throw new Error("Abra o app pela tela inicial.");
   if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
-    throw new Error("Instale o aplicativo na tela inicial.");
+    throw new Error("Push indisponível.");
   }
-  if (!VAPID_PUBLIC_KEY) throw new Error("Chave VAPID ausente.");
+  if (!VAPID_PUBLIC_KEY) throw new Error("VAPID não configurada.");
 
   const permission = await Notification.requestPermission();
   if (permission !== "granted") throw new Error("Permissão não concedida.");
@@ -83,6 +81,12 @@ export async function enableWebPushOnDevice(customLabel?: string) {
   await registerServiceWorker();
   const reg = await navigator.serviceWorker.ready;
   let sub = await reg.pushManager.getSubscription();
+
+  if (sub && sub.options.applicationServerKey &&
+      abToB64Url(sub.options.applicationServerKey) !== VAPID_PUBLIC_KEY.replace(/=+$/, "")) {
+    await sub.unsubscribe();
+    sub = null;
+  }
 
   if (!sub) {
     sub = await reg.pushManager.subscribe({
@@ -95,24 +99,20 @@ export async function enableWebPushOnDevice(customLabel?: string) {
   const p256dh = abToB64Url(sub.getKey("p256dh"));
   const auth = abToB64Url(sub.getKey("auth"));
 
-  if (!p256dh || !auth) throw new Error("Inscrição inválida.");
+  if (!p256dh || !auth) throw new Error("Falha nas chaves do dispositivo.");
 
-  const { data, error } = await supabase
-    .from("push_subscriptions")
-    .upsert({
-      user_id: userId,
-      device_id: getOrCreateDeviceId(),
-      device_label: customLabel || detectDeviceLabel(),
-      endpoint: sub.endpoint,
-      p256dh,
-      auth,
-      user_agent: navigator.userAgent,
-      platform: navigator.platform || "unknown",
-      is_standalone: isStandalonePWA(),
-      is_active: true
-    }, { onConflict: "endpoint" })
-    .select()
-    .single();
+  const { data, error } = await supabase.from("push_subscriptions").upsert({
+    user_id: userId,
+    device_id: getOrCreateDeviceId(),
+    device_label: customLabel || detectDeviceLabel(),
+    endpoint: sub.endpoint,
+    p256dh,
+    auth,
+    user_agent: navigator.userAgent,
+    platform: navigator.platform || "unknown",
+    is_standalone: isStandalonePWA(),
+    is_active: true
+  }, { onConflict: "endpoint" }).select().single();
 
   if (error) throw new Error(error.message);
   return { permission, subscription: sub, record: data };
@@ -139,7 +139,8 @@ export async function sendRealWebPush(input: {
   const { data, error } = await supabase.functions.invoke("send-push", {
     body: {
       ...input,
-      title: "[SIMULAÇÃO] " + (input.title || "Venda de teste")
+      title: "[SIMULAÇÃO] " + (input.title || "Venda de teste"),
+      body: "[TESTE] " + (input.body || "Venda fictícia de demonstração.")
     }
   });
 
@@ -154,6 +155,7 @@ export async function runDiagnosticCheck() {
   const swSupported = "serviceWorker" in navigator;
   const pushSupported = "PushManager" in window;
   const permission = getNotificationPermissionSafe();
+
   let swState = "não registrado";
   let swScope = "-";
   let currentSub: PushSubscription | null = null;
@@ -162,7 +164,7 @@ export async function runDiagnosticCheck() {
     const reg = await navigator.serviceWorker.getRegistration();
     if (reg) {
       swScope = reg.scope;
-      swState = reg.active ? "active" : reg.installing ? "installing" : "waiting";
+      swState = reg.active ? "active" : "installing";
       currentSub = await reg.pushManager.getSubscription().catch(() => null);
     }
   }
@@ -181,6 +183,7 @@ export async function runDiagnosticCheck() {
 
   try {
     const userId = await ensureSession();
+
     const { error, count } = await supabase
       .from("push_subscriptions")
       .select("id", { count: "exact", head: true })
@@ -194,10 +197,10 @@ export async function runDiagnosticCheck() {
       body: { ping: true }
     });
 
-    edgeOk = !result.error && !!result.data?.ok;
-    edgeMessage = result.error?.message || result.data?.error || "Conectada";
+    edgeOk = !result.error && Boolean(result.data?.ok);
+    edgeMessage = edgeOk ? "Conectada" : result.error?.message || result.data?.error || "Erro";
   } catch (error) {
-    edgeMessage = error instanceof Error ? error.message : "Inacessível";
+    edgeMessage = error instanceof Error ? error.message : "Erro de conexão";
   }
 
   return {
